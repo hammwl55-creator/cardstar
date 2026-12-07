@@ -28,6 +28,8 @@ sys.path[:0] = [HERE, os.path.join(HERE, "vendor")]
 import iax2  # noqa: E402
 import iax2.call  # noqa: E402
 import iax2.registration  # noqa: E402
+from iax2.codecs.slin import WIRE  # noqa: E402
+from iax2.formats import format_info  # noqa: E402
 
 import cardstar_layout  # noqa: E402
 import cardstar_mic  # noqa: E402
@@ -50,9 +52,62 @@ def _auth_reply_no_plaintext(creds, methods, challenge):
 iax2.call.build_auth_reply = _auth_reply_no_plaintext
 iax2.registration.build_auth_reply = _auth_reply_no_plaintext
 
-# Receive audio: played through PipeWire with pacat (8 kHz, 16-bit, mono).
+# Receive audio: played through PipeWire with pacat (16-bit mono; 8 kHz for
+# ulaw, 16 kHz on a slin16 link).
 PLAYER = ["pacat", "--playback", "--raw", "--format=s16le", "--rate=8000",
           "--channels=1", "--latency-msec=80", "--client-name=cardstar"]
+
+
+def at_rate(cmd: list, rate: int) -> list:
+    """The pacat command with its --rate set for this link."""
+    return [f"--rate={rate}" if a.startswith("--rate=") else a for a in cmd]
+
+
+class ByteOrderGuess:
+    """slin16 byte order differs by server: Ampersand hubs send it little-endian,
+    Asterisk (ASL3, HamVOIP) big-endian. Read the right way, speech is smooth
+    from one sample to the next; read the wrong way it looks like loud noise.
+    Compares both readings over the first stretch of received sound."""
+
+    NEED = 10          # sound frames before deciding
+    GIVE_UP = 50       # no clear answer after this many: keep the first guess
+    MARGIN = 1.5       # the wrong order must look this much rougher
+
+    def __init__(self):
+        self.frames = 0
+        self.score = {True: 0.0, False: 0.0}   # little-endian?: roughness
+        self.decided = None                    # None = still listening
+
+    @staticmethod
+    def roughness(a) -> float:
+        level = sum(map(abs, a)) / len(a)
+        step = sum(abs(a[i] - a[i - 1]) for i in range(1, len(a))) / (len(a) - 1)
+        return step / level if level else 0.0
+
+    def feed(self, payload: bytes):
+        """Give it raw slin payloads. Returns True/False (little-endian?) once
+        it is sure, or None while it is still listening."""
+        if self.decided is not None or len(payload) < 4:
+            return self.decided
+        le = array.array("h", payload[: len(payload) & ~1])
+        be = array.array("h", le)
+        if sys.byteorder == "little":
+            be.byteswap()
+        else:
+            le.byteswap()
+        loudness = min(sum(map(abs, le)), sum(map(abs, be))) / len(le)
+        if loudness < RX_NOISE:            # silence reads the same both ways
+            return None
+        self.frames += 1
+        self.score[True] += self.roughness(le)
+        self.score[False] += self.roughness(be)
+        if self.frames >= self.NEED:
+            lo, hi = sorted(self.score.values())
+            if hi > lo * self.MARGIN:
+                self.decided = self.score[True] < self.score[False]
+            elif self.frames >= self.GIVE_UP:
+                self.decided = WIRE["little"]
+        return self.decided
 JITTER_MIN_MS = 200      # audio cushion against uneven Wi-Fi (tested: 60 ms
 JITTER_MAX_MS = 500      # dropped ~12% of packets, 200 ms dropped ~0.1%)
 RX_THRESHOLD = 400       # sample level that counts as "someone talking"
@@ -111,7 +166,7 @@ def mic_boost(pcm: bytes, gain: float) -> bytes:
 # Transmit audio: recorded from the mic with pacat, 20 ms at a time.
 RECORDER = ["pacat", "--record", "--raw", "--format=s16le", "--rate=8000",
             "--channels=1", "--latency-msec=40", "--client-name=cardstar-mic"]
-FRAME_BYTES = 320        # 20 ms of 8 kHz 16-bit mono
+FRAME_BYTES = 320        # 20 ms of 8 kHz 16-bit mono (640 at 16 kHz)
 MIC_GAIN = cardstar_setup.DEFAULT_MIC_GAIN  # the built-in mic is quiet; boost it
 LIMIT_KNEE = 24000       # above the normal gain, peaks past this are squeezed
 TX_TIMEOUT = 120         # seconds: auto-stop transmitting (safety)
@@ -125,6 +180,13 @@ GUARD_EVERY = 0.1        # how often the transmit guard checks
 SPACE_REPEAT = 0.12
 RECONNECT_FIRST = 5
 RECONNECT_MAX = 60
+
+
+def who(cfg: dict) -> str:
+    """How we are identified: the IAX2 user name, or the private node."""
+    if cfg.get("login") == "private":
+        return f"node {cfg.get('my_node', '')}"
+    return cfg["username"]
 
 
 # ---- connection logic -------------------------------------------------
@@ -148,6 +210,9 @@ class Client:
         self.rx_vol = RX_VOL_START
         self.agc = AutoGain()
         self.rx_frames = self.rx_lost = 0
+        self.codec = ""            # what this link really uses, e.g. "SLIN16"
+        self.rate = 8000           # audio rate of this link
+        self.order = None          # slin byte-order check for this call
         self.typed = ""            # DTMF command being typed (not sent yet)
         self.dtmf = ""             # last command sent (for display)
         self._dtmf_q = asyncio.Queue()
@@ -218,22 +283,36 @@ class Client:
 
     async def _connect(self) -> None:
         cfg = self.cfg
-        self.set("CONNECTING", f"{cfg['username']} -> {cfg['node']}")
+        private = cfg.get("login") == "private"
+        self.set("CONNECTING", f"{who(cfg)} -> {cfg['node']}")
+        # slin16 first only when it is switched on; ulaw is always the fallback.
+        formats = [iax2.Format.ULAW]
+        if cfg.get("codec") == "slin16":
+            formats = [iax2.Format.SLIN16, iax2.Format.ULAW]
+            order = cfg.get("slin_byte_order", "auto")
+            # First guess: a private node means an Ampersand hub (little-endian).
+            WIRE["little"] = order == "little" or (order == "auto" and private)
+        else:
+            WIRE["little"] = False              # the library's normal order
         try:
             call = await self.ep.dial(
                 cfg["host"], cfg["node"], port=cfg["port"],
-                username=cfg["username"], secret=cfg["secret"],
-                **cardstar_setup.caller_args(cfg["caller_id"]),
-                formats=[iax2.Format.ULAW],
+                **cardstar_setup.dial_args(cfg),
+                formats=formats,
                 timeout=20,
             )
         except iax2.AuthenticationError:
             self.want_connected = False     # retrying a wrong secret is pointless
-            self.set("FAILED", "Login refused - s=setup")
+            if private:                     # we have no secret: the hub wanted one
+                self.set("FAILED", "Hub wants a password: private node set?")
+            else:
+                self.set("FAILED", "Login refused - s=setup")
             return
         except iax2.CallRejected as e:
             self.want_connected = False
-            if PLAINTEXT_REFUSED in str(e):
+            if private and ("no authority" in str(e).lower() or PLAINTEXT_REFUSED in str(e)):
+                self.set("FAILED", "Hub wants a password: private node set?")
+            elif PLAINTEXT_REFUSED in str(e):
                 self.set("FAILED", "Server wants plain-text login: refused")
             elif "no authority" in str(e).lower():     # bad username or secret
                 self.set("FAILED", "Login refused - s=setup")
@@ -249,6 +328,10 @@ class Client:
                 self._retry = asyncio.create_task(self._reconnect_loop())
             return
         self.call = call
+        info = format_info(call.format)
+        self.codec, self.rate = info.name.upper(), info.sample_rate
+        auto = cfg.get("slin_byte_order", "auto") == "auto"
+        self.order = ByteOrderGuess() if info.name == "slin16" and auto else None
         self.since = time.monotonic()
         self.set("CONNECTED", f"Node {cfg['node']}")
         asyncio.create_task(self._watch(call))
@@ -313,7 +396,7 @@ class Client:
         """Read the mic all the time; send it only while PTT is on."""
         try:
             mic = await asyncio.create_subprocess_exec(
-                *RECORDER, stdout=asyncio.subprocess.PIPE,
+                *at_rate(RECORDER, self.rate), stdout=asyncio.subprocess.PIPE,
                 stdin=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         except OSError as e:
             self.ptt_off()
@@ -322,7 +405,7 @@ class Client:
         self.mic_proc = mic
         try:
             while not call.is_ended:
-                pcm = await mic.stdout.readexactly(FRAME_BYTES)
+                pcm = await mic.stdout.readexactly(FRAME_BYTES * self.rate // 8000)
                 self.mic_last = time.monotonic()
                 if not self.tx:
                     continue
@@ -347,17 +430,26 @@ class Client:
         self.rx_frames = self.rx_lost = 0
         try:
             player = await asyncio.create_subprocess_exec(
-                *PLAYER, stdin=asyncio.subprocess.PIPE,
+                *at_rate(PLAYER, self.rate), stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         except OSError as e:
             self.detail = f"No speaker: {e}"
             return
         try:
             async for frame in call.playout(min_delay=JITTER_MIN_MS, max_delay=JITTER_MAX_MS):
+                undecided = False
+                if self.order is not None and not frame.lost:
+                    little = self.order.feed(frame.payload)
+                    if little is None:
+                        undecided = self.order.frames > 0   # sound, order not known yet
+                    elif WIRE["little"] != little:
+                        WIRE["little"] = little             # both directions follow
                 try:
                     pcm = frame.pcm
                 except iax2.CodecError:
                     continue
+                if undecided:
+                    pcm = bytes(len(pcm))   # never blast noise from the wrong byte order
                 if frame.lost and self.rx_frames == 0:
                     continue          # padding before first packet: not a loss
                 self.rx_frames += 1
@@ -480,7 +572,7 @@ def draw(scr, c: Client) -> None:
         scr.refresh()
         return
 
-    put(0, 0, f"CardStar {c.cfg['node']}  {c.cfg['username']}", curses.A_BOLD)
+    put(0, 0, f"CardStar {c.cfg['node']}  {who(c.cfg)}", curses.A_BOLD)
     put(1, 0, "-" * (w - 1))
     color = pair(COLORS.get(c.status, 0)) | curses.A_BOLD
     put(2, 0, "Status: ")
@@ -500,8 +592,10 @@ def draw(scr, c: Client) -> None:
             put(5, 6, c.typed + "_  Enter=send", curses.A_BOLD)
         else:
             put(5, 6, "0-9 * # then Enter", curses.A_DIM)
+        # Only this link (CardStar <-> the node). Other links may differ.
+        put(6, 0, f"Your link: {c.codec}")
         if c.dtmf:
-            put(6, 0, f"Sent: {c.dtmf}")
+            put(6, 19, f"Sent: {c.dtmf}")
     put(3, 15, f"Vol {c.rx_vol}/5 auto")
     if h >= 9:
         put(h - 2, 0, cardstar_layout.force_quit_note(cardstar_setup.FORCE_QUIT_NOTE),

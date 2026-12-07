@@ -29,9 +29,11 @@ All values shown are made up.
 
 ## First run
 
-CardStar asks for: server, port (blank = 4569), username, secret, node
+CardStar asks for: server, port (blank = 4569), login type (secret, or
+private node; see below), username, secret, node
 number, and an optional caller ID (digits are sent as a number, anything
-else as a name; your server may override it), and mic gain (1 to 10, blank = 4).
+else as a name; your server may override it), audio (ulaw or slin16), and
+mic gain (1 to 10, blank = 4).
 Press Enter to move to the next field; Enter on the last field saves.
 Esc quits on the first-run setup screen, and goes back without saving when you
 are changing existing settings.
@@ -44,6 +46,26 @@ from a computer, press `d`, then `s`.
 Settings are saved in `~/.config/cardstar/config`, readable only by your user.
 The secret is stored there as plain text, because it is needed to log in.
 CardStar keeps no log. Uninstalling leaves the settings file in place.
+
+## Private node login (Ampersand hubs)
+
+Some Ampersand hubs let a node in by its number and the address it calls
+from, with no secret (the hub owner adds it with `private put`). Set Login to
+`private` with Left/Right and type your node number in "My node"; Username,
+Secret and Caller ID are then not used. Off by default.
+
+## 16 kHz audio (slin16)
+
+Set Audio to `slin16` with Left/Right. CardStar then asks for slin16 first
+and falls back to ulaw if the server can't do it. The main screen shows what
+your link really uses: "Your link: SLIN16" or "Your link: ULAW". Only your own
+link: other links on the node may be narrower. The difference is easiest to
+hear in headphones. Off by default.
+
+Ampersand and Asterisk send slin16 in opposite byte orders. CardStar works it
+out from the first sound it hears (muted until then). If you ever need to
+fix it, add `"slin_byte_order": "little"` (Ampersand) or `"big"` (Asterisk)
+to the settings file.
 
 ## Login security
 
@@ -92,6 +114,9 @@ terminal reports less than 80x24. To choose yourself (first match wins):
 
 On a Debian system: `sh packaging/build.sh` (needs `dpkg-deb`). Nothing is
 downloaded.
+
+Tests: `python3 -m unittest discover -s tests` and `python3 tests/pty_compact.py`
+(local fake servers only; nothing leaves the machine).
 
 ## License
 

@@ -23,19 +23,44 @@ MIN_MIC_GAIN, MAX_MIC_GAIN = 1.0, 10.0
 FIELDS = [
     ("host", "Server", "Name or IP address of your server", 253),
     ("port", "Port", "Blank = 4569", 5),
+    ("login", "Login", "Left/Right: secret or private node", 7),
     ("username", "Username", "Your IAX2 login name", 64),
     ("secret", "Secret", "Saved as plain text in a private file", 128),
+    ("my_node", "My node", "Your private node number on the hub", 20),
     ("node", "Node", "Node number to connect to", 20),
     ("caller_id", "Caller ID", "Optional - may be left blank", 64),
+    ("codec", "Audio", "Left/Right: ulaw, or slin16 (16 kHz)", 6),
     ("mic_gain", "Mic gain", "1 to 10, blank = 4 (normal)", 4),
 ]
+# Settings picked with Left/Right. The first choice is the default, and is
+# what a settings file from CardStar 0.1.x (without these keys) gets.
+CHOICES = {
+    "login": ["secret", "private"],     # private = Ampersand "private put" node, no secret
+    "codec": ["ulaw", "slin16"],        # slin16 is offered first, ulaw kept as fallback
+}
+BYTE_ORDERS = ["auto", "little", "big"]  # slin16 wire order; file-only setting
+# The IAX2 user name a private node calls in with (as in "private put ... radio@...").
+PRIVATE_USERNAME = "radio"
+
+
+def visible(values) -> list:
+    """The fields that apply to the chosen login mode."""
+    private = values.get("login") == "private"
+    hide = {"username", "secret", "caller_id"} if private else {"my_node"}
+    return [f for f in FIELDS if f[0] not in hide]
 FORCE_QUIT_NOTE = "Esc/Home held 5s kills; TX may linger"
 SHOW_HIDE_KEYS = (curses.KEY_LEFT, curses.KEY_RIGHT, "\t")   # on the secret field
 
 
 def check(name: str, value: str) -> str:
     """Return a short complaint about a value, or "" if it is fine."""
-    if name == "host":
+    if name in CHOICES:
+        if value not in CHOICES[name]:
+            return f"{name} must be one of: {', '.join(CHOICES[name])}"
+    elif name == "my_node":
+        if not (value.isascii() and value.isdigit()):
+            return "My node is needed (digits only)"
+    elif name == "host":
         if not value or any(c.isspace() for c in value):
             return "Server is needed (no spaces)"
     elif name == "port":
@@ -81,16 +106,21 @@ def load():
         with open(CONFIG_FILE, encoding="utf-8") as f:
             data = json.load(f)
         cfg = {name: data.get(name, "") for name, *_ in FIELDS}
+        for name, options in CHOICES.items():   # 0.1.x files: today's behaviour
+            if name not in data:
+                cfg[name] = options[0]
         cfg["port"] = str(cfg["port"])
         gain = clamp_gain(data.get("mic_gain"))
         cfg["mic_gain"] = ""               # checked separately, just above
         if not all(isinstance(v, str) for v in cfg.values()):
             return None
-        if any(check(name, value) for name, value in cfg.items()):
+        if any(check(name, cfg[name]) for name, *_ in visible(cfg)):
             return None
         cfg["port"] = int(cfg["port"] or DEFAULT_PORT)
         cfg["mic_gain"] = gain
         cfg["compact"] = cardstar_layout.config_value(data.get("compact", "auto"))
+        order = data.get("slin_byte_order", "auto")
+        cfg["slin_byte_order"] = order if order in BYTE_ORDERS else "auto"
         return cfg
     except (OSError, ValueError, AttributeError):
         return None
@@ -131,6 +161,7 @@ def footer_keys(editing: bool) -> str:
 
 
 def _draw(scr, values, at, message, editing, reveal) -> None:
+    fields = visible(values)
     scr.erase()
     h, w = scr.getmaxyx()
 
@@ -141,7 +172,7 @@ def _draw(scr, values, at, message, editing, reveal) -> None:
             except curses.error:
                 pass
 
-    name, _label, hint, _longest = FIELDS[at]
+    name, _label, hint, _longest = fields[at]
     if name == "secret":
         value = values["secret"]
         count = f"{len(value)} characters"
@@ -171,15 +202,21 @@ def _draw(scr, values, at, message, editing, reveal) -> None:
                    else cardstar_layout.force_quit_note(FORCE_QUIT_NOTE), 0))
     footer.append((footer_keys(editing), curses.A_DIM))
     rows = max(1, h - len(footer))          # fields visible; scrolls if short
-    first = max(0, min(at - rows + 1, len(FIELDS) - rows))
+    first = max(0, min(at - rows + 1, len(fields) - rows))
 
     y = 0
-    if rows > len(FIELDS):
+    if rows > len(fields):
         put(y, 0, "CardStar setup", curses.A_BOLD)
         y += 1
     room = max(1, w - 14)
-    for i, (name, label, _hint, _max) in enumerate(FIELDS[first:first + rows], first):
-        value = values[name]
+    for i, (name, label, _hint, _max) in enumerate(fields[first:first + rows], first):
+        value = values.get(name, CHOICES[name][0] if name in CHOICES else "")
+        if name in CHOICES:
+            shown = f"< {value} >" if i == at else value
+            put(y, 0, f"{label:<10}: ", curses.A_BOLD if i == at else 0)
+            put(y, 12, shown[-room:])
+            y += 1
+            continue
         if name == "secret":
             shown = "*" * len(value)
             if editing and not value:
@@ -202,40 +239,51 @@ async def setup_screen(scr, old, stop):
     """Ask for the settings. Returns the saved settings, or None if cancelled.
     `old` is None on first run (every field starts empty)."""
     values = {name: "" for name, *_ in FIELDS}
+    for name, options in CHOICES.items():
+        values[name] = options[0]
     if old:
         for name in values:
             if name != "secret":        # the secret is never put back on screen
-                values[name] = str(old.get(name, ""))
+                values[name] = str(old.get(name, values[name]))
         values["mic_gain"] = f"{clamp_gain(old.get('mic_gain')):g}"[:4]
     at, message, reveal = 0, "", False
     scr.nodelay(True)
     scr.bkgd(" ", 0)
     scr.clear()
     while not stop.is_set():
-        reveal = reveal and FIELDS[at][0] == "secret"   # hide on leaving it
+        fields = visible(values)
+        at = min(at, len(fields) - 1)
+        reveal = reveal and fields[at][0] == "secret"   # hide on leaving it
         _draw(scr, values, at, message, bool(old), reveal)
         try:
             key = scr.get_wch()
         except curses.error:           # nothing typed
             await asyncio.sleep(0.03)
             continue
-        name, _label, _hint, longest = FIELDS[at]
+        name, _label, _hint, longest = fields[at]
         if key == "\x1b":
             return None
+        if name in CHOICES and key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+            opts = CHOICES[name]
+            step = 1 if key == curses.KEY_RIGHT else -1
+            values[name] = opts[(opts.index(values[name]) + step) % len(opts)]
+            message = ""
+            scr.clear()
+            continue
         if name == "secret" and key in SHOW_HIDE_KEYS:
             reveal = not reveal
             scr.clear()
             continue
         if key in ("\n", "\r", curses.KEY_ENTER):
             message = ""
-            if at < len(FIELDS) - 1:
+            if at < len(fields) - 1:
                 at += 1
                 continue
             cfg = dict(values)
             cfg["secret"] = cfg["secret"].strip()   # stray spaces from pasting
             if old and not cfg["secret"]:
-                cfg["secret"] = old["secret"]
-            bad = [(i, check(f[0], cfg[f[0]])) for i, f in enumerate(FIELDS)]
+                cfg["secret"] = old.get("secret", "")
+            bad = [(i, check(f[0], cfg[f[0]])) for i, f in enumerate(fields)]
             bad = [(i, why) for i, why in bad if why]
             if bad:
                 at, message = bad[0]
@@ -243,6 +291,7 @@ async def setup_screen(scr, old, stop):
             cfg["port"] = int(cfg["port"] or DEFAULT_PORT)
             cfg["mic_gain"] = clamp_gain(cfg["mic_gain"] or DEFAULT_MIC_GAIN)
             cfg["compact"] = old.get("compact", "auto") if old else read_compact()
+            cfg["slin_byte_order"] = old.get("slin_byte_order", "auto") if old else "auto"
             try:
                 save(cfg)
             except OSError:
@@ -252,9 +301,12 @@ async def setup_screen(scr, old, stop):
         if key == curses.KEY_UP:
             at, message = max(0, at - 1), ""
         elif key in (curses.KEY_DOWN, "\t"):
-            at, message = min(len(FIELDS) - 1, at + 1), ""
+            at, message = min(len(fields) - 1, at + 1), ""
         elif key in ("\x7f", "\b", curses.KEY_BACKSPACE):
-            values[name] = values[name][:-1]
+            if name not in CHOICES:
+                values[name] = values[name][:-1]
+        elif name in CHOICES:
+            continue                       # chosen with Left/Right, not typed
         elif isinstance(key, str) and key.isprintable() and len(values[name]) < longest:
             values[name] += key
             message = ""
@@ -269,3 +321,12 @@ def caller_args(caller_id: str) -> dict:
     if re.fullmatch(r"[0-9+*#]+", caller_id):
         return {"caller_number": caller_id}
     return {"caller_name": caller_id}
+
+
+def dial_args(cfg: dict) -> dict:
+    """Who we say we are when we call: an IAX2 login (user + secret), or a
+    private node (its number, no secret) on an Ampersand hub."""
+    if cfg.get("login") == "private":
+        return {"username": PRIVATE_USERNAME, "caller_number": cfg["my_node"]}
+    return {"username": cfg["username"], "secret": cfg["secret"],
+            **caller_args(cfg["caller_id"])}

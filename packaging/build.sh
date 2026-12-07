@@ -19,7 +19,7 @@ cp -R vendor/iax2 vendor/iax2-0.1.0b2.dist-info "$APP/vendor/"
 cp packaging/cardstar "$AL/bin/cardstar"
 cp packaging/cardstar.desktop "$AL/applications/"
 cp packaging/cardstar_100.png "$AL/share/images/"
-cp LICENSE README.md packaging/copyright "$DOC/"
+cp LICENSE README.md CHANGELOG.md packaging/copyright "$DOC/"
 find "$ROOT" \( -name __pycache__ -o -name '._*' -o -name .DS_Store \) -prune -exec rm -rf {} +
 
 find "$ROOT" -type d -exec chmod 0755 {} +

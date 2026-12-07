@@ -404,8 +404,9 @@ def main():
     app.key("s", 1.0)
     app.settle()
     shots["setup (editing)"] = app.screen.text(AREA_R, AREA_C)
-    check("compact: setup screen", "Mic gain" in app.screen.text())
-    for _ in range(3):
+    # 0.2.0: the field list scrolls (Mic gain is further down) and Login comes before Username
+    check("compact: setup screen", "Server" in app.screen.text() and "Login" in app.screen.text())
+    for _ in range(4):
         app.key("\x1bOB", 0.3)               # down to the secret field
     app.key("\x1bOD", 0.6)                  # Left = show
     app.settle()
@@ -415,6 +416,7 @@ def main():
     app.settle()
     for _ in range(6):
         app.key("\x1bOB", 0.2)
+    check("compact: setup scrolls to Mic gain", "Mic gain" in app.screen.text())
     app.key("\x1b", 1.0)                    # Esc = back
     app.settle()
     shots["back from setup"] = app.screen.text(AREA_R, AREA_C)

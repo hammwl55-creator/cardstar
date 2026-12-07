@@ -89,7 +89,7 @@ def client(**kw):
     c = types.SimpleNamespace(
         tx=False, tx_since=None, tx_peak=0, tx_best=0, rx=False, since=None,
         connected=False, status="IDLE", detail="Press c to connect", typed="",
-        dtmf="", rx_vol=4,
+        dtmf="", rx_vol=4, codec="ULAW",
         cfg={"node": "12345", "username": "testuser", "mic_gain": 4.0})
     for k, v in kw.items():
         setattr(c, k, v)
@@ -115,6 +115,11 @@ MAIN_SCREENS = {
                              typed="*" + "1" * 19, dtmf="*3" + "9" * 18, since=now()),
     "disconnecting": dict(status="DISCONNECTING", detail=""),
     "long-names": dict(cfg={"node": "9" * 20, "username": "u" * 64, "mic_gain": 4.0}),
+    # 0.2.0: private-node login, slin16 link, a long DTMF command beside "Your link"
+    "private-slin16": dict(status="CONNECTED", detail="Node 12345", connected=True,
+                           since=now(), codec="SLIN16", dtmf="*3" + "9" * 18,
+                           cfg={"node": "9" * 20, "login": "private", "my_node": "9" * 20,
+                                "username": "", "mic_gain": 4.0}),
 }
 for vol in range(1, 6):
     MAIN_SCREENS[f"volume-{vol}"] = dict(rx_vol=vol, status="CONNECTED",
@@ -133,6 +138,8 @@ SETUP_VALUES = {
     "host": "h" * 253, "port": "65535", "username": "u" * 64, "secret": SECRET,
     "node": "9" * 20, "caller_id": "c" * 64, "mic_gain": "10",
 }
+# 0.2.0: a private-node login (made-up node numbers), slin16 on.
+PRIVATE_VALUES = dict(SETUP_VALUES, login="private", my_node="9" * 20, codec="slin16")
 
 
 class CompactBase(unittest.TestCase):
@@ -196,10 +203,10 @@ class TestMainScreens(CompactBase):
 class TestSetupScreens(CompactBase):
     def test_every_field_fits(self):
         for editing in (False, True):
-            for at in range(len(setup.FIELDS)):
-                for message in ("", "Node number is needed (digits only)",
-                                "Could not save the settings file"):
-                    for values in (SETUP_VALUES, {k: "" for k in SETUP_VALUES}):
+            for values in (SETUP_VALUES, {k: "" for k in SETUP_VALUES}, PRIVATE_VALUES):
+                for at in range(len(setup.visible(values))):
+                    for message in ("", "Node number is needed (digits only)",
+                                    "Could not save the settings file"):
                         name = f"setup at={at} editing={editing} msg={bool(message)}"
                         with self.subTest(screen=name, full=bool(values["host"])):
                             win = FakeWin()
@@ -207,13 +214,16 @@ class TestSetupScreens(CompactBase):
                             self.check_fits(win, name)
 
     def test_all_fields_and_footer_visible(self):
-        win = FakeWin()
-        setup._draw(win, dict(SETUP_VALUES), 0, "", True, False)
-        text = win.text()
-        for _name, label, _hint, _max in setup.FIELDS:
-            self.assertIn(f"{label:<10}: ", text)
-        self.assertIn(layout.FORCE_QUIT_SHORT, text)
-        self.assertEqual(win.lines()[ROWS - 1], setup.footer_keys(True))
+        # 0.2.0: more fields than rows, so the list scrolls: each field must be
+        # on screen when the cursor is on it, with the footer always shown.
+        for values in (SETUP_VALUES, PRIVATE_VALUES):
+            for at, (_name, label, _hint, _max) in enumerate(setup.visible(values)):
+                win = FakeWin()
+                setup._draw(win, dict(values), at, "", True, False)
+                text = win.text()
+                self.assertIn(f"{label:<10}: ", text)
+                self.assertIn(layout.FORCE_QUIT_SHORT, text)
+                self.assertEqual(win.lines()[ROWS - 1], setup.footer_keys(True))
 
     def test_show_hide_secret_fits(self):
         at = [f[0] for f in setup.FIELDS].index("secret")
@@ -371,7 +381,10 @@ class TestSettingsFile(unittest.TestCase):
     def run_setup(self, old, keys):
         win = FakeWin(keys=keys)
         stop = asyncio.Event()
-        return asyncio.run(setup.setup_screen(win, old, stop)), win
+
+        async def go():        # never hang: give up after 5 s with no result
+            return await asyncio.wait_for(setup.setup_screen(win, old, stop), 5)
+        return asyncio.run(go()), win
 
     def test_setup_screen_keeps_key(self):
         self.write(dict(self.OLD, compact=False))
@@ -385,15 +398,17 @@ class TestSettingsFile(unittest.TestCase):
 
     def test_first_run_keeps_key_from_incomplete_file(self):
         self.write({"compact": True})
-        keys = (list("example.org") + ["\n", "\n"] + list("testuser") + ["\n"]
-                + list("made-up-secret") + ["\n"] + list("12345") + ["\n", "\n", "\n"])
+        # 0.2.0: one more Enter for Login (after Port), one for Audio (before Mic gain)
+        keys = (list("example.org") + ["\n", "\n", "\n"] + list("testuser") + ["\n"]
+                + list("made-up-secret") + ["\n"] + list("12345") + ["\n", "\n", "\n", "\n"])
         new, _ = self.run_setup(None, keys)
         self.assertIsNotNone(new)
         self.assertIs(self.read()["compact"], True)
 
     def test_first_run_writes_auto(self):
-        keys = (list("example.org") + ["\n", "\n"] + list("testuser") + ["\n"]
-                + list("made-up-secret") + ["\n"] + list("12345") + ["\n", "\n", "\n"])
+        # 0.2.0: one more Enter for Login (after Port), one for Audio (before Mic gain)
+        keys = (list("example.org") + ["\n", "\n", "\n"] + list("testuser") + ["\n"]
+                + list("made-up-secret") + ["\n"] + list("12345") + ["\n", "\n", "\n", "\n"])
         new, _ = self.run_setup(None, keys)
         self.assertIsNotNone(new)
         self.assertEqual(self.read()["compact"], "auto")
