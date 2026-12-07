@@ -51,6 +51,7 @@ class JitterStats:
         played: Frames released in order.
         lost: Gaps reported (no frame at its turn).
         late: Frames discarded because they arrived after their turn.
+        realigned: Times the playout grid moved to an off-grid newer frame.
         duplicates: Frames discarded as duplicates.
         out_of_order: Frames that arrived with a timestamp lower than a
             previously received one.
@@ -62,6 +63,7 @@ class JitterStats:
     played: int = 0
     lost: int = 0
     late: int = 0
+    realigned: int = 0
     duplicates: int = 0
     out_of_order: int = 0
     jitter: float = 0.0
@@ -129,7 +131,11 @@ class JitterBuffer(Generic[F]):
         if self._highest_ts is not None and ts < self._highest_ts:
             st.out_of_order += 1
         self._highest_ts = ts if self._highest_ts is None else max(ts, self._highest_ts)
-        if self._next_ts is not None and ts < self._next_ts:
+        # Late = at or before the last slot already played. A frame newer than
+        # that but off the frame grid (e.g. Ampersand's first frame of a cached
+        # greeting, stamped "now", followed by 20 ms-grid frames) is kept, and
+        # get() moves the grid to it. (CardStar change, 2026-12-07)
+        if self._next_ts is not None and ts <= self._next_ts - self.frame_ms:
             st.late += 1
             return
         i = bisect.bisect_left(self._keys, ts)
@@ -169,10 +175,16 @@ class JitterBuffer(Generic[F]):
                 self._keys.pop(0)
                 out.append(self._frames.pop(0))
                 st.played += 1
-            elif self._keys and self._keys[0] < self._next_ts:
+            elif self._keys and self._keys[0] <= self._next_ts - self.frame_ms:
                 self._keys.pop(0)
                 self._frames.pop(0)
                 st.late += 1
+                continue
+            elif self._keys and self._keys[0] < self._next_ts:
+                # Newer than the last frame played but off the grid: follow the
+                # sender's grid from here instead of discarding every frame.
+                self._next_ts = self._keys[0]
+                st.realigned += 1
                 continue
             elif not self._frames and now_ms - due > self.max_delay:
                 # Long silence (e.g. sender stopped): re-anchor on the next frame.

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.1
+
+- **Fix: no sound from some hubs.** When a hub starts sending the moment
+  it answers (an Ampersand hub playing a cached greeting does this), its first
+  packet can be stamped a few milliseconds off the regular 20 ms steps that
+  follow. CardStar timed playback from that first packet and then threw away
+  every later packet as "late", so the whole call stayed silent: greeting,
+  parrot and everyone talking. It now follows the hub's steps instead.
+  Packets that really are late are still dropped as before. Affects ulaw and
+  slin16, and 0.1.x/0.2.0 alike; no settings change.
+- Tests: `tests/test_jitter.py` (the playback buffer, including real timing
+  captured from such a hub, timing only), and calls to a fake hub that starts
+  off-grid in `tests/test_v020.py`.
+
 ## 0.2.0
 
 Settings files from 0.1.x keep working with no edits. Without the new

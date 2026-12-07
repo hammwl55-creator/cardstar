@@ -75,12 +75,12 @@ class FakeServer:
     """An IAX2 node. auth: "md5", "plaintext" or None (guest, like a private
     node on an Ampersand hub). send_order: byte order of the slin16 it sends."""
 
-    def __init__(self, formats, auth="md5", send_order="little"):
+    def __init__(self, formats, auth="md5", send_order="little", offgrid=False):
         self.prefs = [int(f) for f in formats]   # like Ampersand: caller's first choice wins
         self.mask = 0
         for f in formats:
             self.mask |= int(f)
-        self.auth, self.send_order = auth, send_order
+        self.auth, self.send_order, self.offgrid = auth, send_order, offgrid
         self.info = None
         self.format = None
         self.voice = []
@@ -116,11 +116,20 @@ class FakeServer:
             await asyncio.sleep(0.4)
             loop = asyncio.get_running_loop()
             t0 = loop.time()
+            # offgrid: like amp-hub's cached greeting, the first frame is stamped
+            # "now" (off the 20 ms grid) and the rest follow the grid: 43, 60, 80...
+            grid0 = (int(call.session._ms_since_offset()) // 20 + 2) * 20
             for i in range(60):                        # 1.2 s of sound, then nothing
                 if fmt == int(iax2.Format.SLIN16):
-                    call.send_audio(pack(tone(16000, 20, i * 320), self.send_order == "little"))
+                    payload = pack(tone(16000, 20, i * 320), self.send_order == "little")
                 else:
-                    call.send_pcm(pack(tone(8000, 20, i * 160), True))
+                    payload = call._tx_codec.encode(pack(tone(8000, 20, i * 160), True))
+                if self.offgrid:
+                    ts = grid0 - 17 if i == 0 else grid0 + 20 * (i - 1)
+                    call.session.send(iax2.FrameType.VOICE, fmt, payload, ts=ts,
+                                      samples=call._tx_codec.samples(payload))
+                else:
+                    call.send_audio(payload)
                 await asyncio.sleep(max(0.0, t0 + (i + 1) * 0.02 - loop.time()))
 
     async def close(self):
@@ -370,6 +379,36 @@ class TestSlin16(V020Base):
                 played = self.played(rate)
                 tail = played[-rate // 2:]                       # the last 0.5 s, hub silent
                 self.assertTrue(len(tail) and not any(tail), "idle was not exact silence")
+
+
+class TestOffGridGreeting(V020Base):
+    """0.2.1: an Ampersand hub's cached greeting starts off the 20 ms grid.
+    0.2.0 played the first frame and silently dropped everything after it."""
+
+    def heard_seconds(self, rate):
+        played = self.played(rate)
+        loud = [i for i, s in enumerate(played) if abs(s) > 1000]
+        return (loud[-1] - loud[0]) / rate if loud else 0.0
+
+    def test_old_settings_ulaw(self):
+        self.write(OLD_017)
+        r = self.call(FakeServer([iax2.Format.ULAW], offgrid=True), setup.load())
+        self.assertEqual(r["codec"], "ULAW")
+        self.assertGreater(self.heard_seconds(8000), 1.0)
+
+    def test_private_node_slin16(self):
+        self.write(TestSlin16.AMPERSAND)
+        r = self.call(FakeServer([iax2.Format.SLIN16, iax2.Format.ULAW], auth=None, offgrid=True),
+                      setup.load())
+        self.assertEqual(r["codec"], "SLIN16")
+        self.assertGreater(self.heard_seconds(16000), 1.0)
+        self.check_tone_smooth(self.played(16000))
+
+    def check_tone_smooth(self, played):
+        for i in range(0, len(played) - 320, 320):
+            chunk = played[i:i + 320]
+            if any(chunk):
+                self.assertLess(cardstar.ByteOrderGuess.roughness(chunk), 0.6)
 
 
 class TestByteOrderGuess(unittest.TestCase):
