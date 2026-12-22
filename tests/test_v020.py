@@ -427,14 +427,16 @@ class TestByteOrderGuess(unittest.TestCase):
 
 
 class TestHonestDisplay(unittest.TestCase):
-    def test_your_link_line(self):
+    def test_your_link_codec(self):
+        # 0.3.0: the codec of your own link is in the header, after the node.
         sys.path.insert(0, HERE)
         from test_compact import FakeWin, client
+        import cardstar_ui
         for codec in ("ULAW", "SLIN16"):
             win = FakeWin()
             cardstar.draw(win, client(status="CONNECTED", connected=True,
                                       since=time.monotonic(), codec=codec))
-            self.assertIn(f"Your link: {codec}", win.text())
+            self.assertIn(f"12345 {cardstar_ui.G['sep']} {codec}", win.lines()[0])
 
 
 if __name__ == "__main__":

@@ -1,14 +1,14 @@
 {
   "package_name": "cardstar",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "app_name": "CardStar",
   "bin_name": "cardstar",
   "description": "Unofficial AllStar (IAX2) client for the CardputerZero",
   "store": {
     "summary": "Unofficial AllStar (IAX2) client: push-to-talk and DTMF for your node",
-    "description": "Connect to your own AllStar node over IAX2. Needs an IAX2 login on a server you are allowed to use. The secret is stored as plain text in a private file. Stop transmitting and quit with q: holding Esc/Home force-quits and can leave the node transmitting until the server times out. A valid amateur radio license is required to transmit. Not affiliated with AllStarLink.",
+    "description": "Connect to your own AllStar node over IAX2. Needs an IAX2 login on a server you are allowed to use. Keeps the call going with the screen off when Runs in background is on for CardStar in Settings. The secret is stored as plain text in a private file. Stop transmitting and quit with q: holding Esc/Home force-quits and can leave the node transmitting until the server times out. A valid amateur radio license is required to transmit. Not affiliated with AllStarLink.",
     "categories": ["Radio & Comms"],
-    "screenshots": ["screenshots/launcher.png", "screenshots/setup.png", "screenshots/connection-failed.png"],
+    "screenshots": ["screenshots/launcher.png", "screenshots/linked.png", "screenshots/receiving.png", "screenshots/transmitting.png", "screenshots/setup.png", "screenshots/connection-failed.png"],
     "icon": "store/icon_256.png",
     "license": "GPL-2.0-only",
     "source_repo": "https://github.com/hammwl55-creator/cardstar",
@@ -20,7 +20,7 @@
       "imu": false,
       "network": true,
       "additional_hardware": false,
-      "background_service": false,
+      "background_service": true,
       "external_display": false
     }
   }

@@ -1,9 +1,9 @@
-# CardStar - checks for the compact (46x10) layout.
+# CardStar - checks for the compact layout (every Gh0st OS text size).
 # Copyright (C) 2026 TheBeardedHamm
 # SPDX-License-Identifier: GPL-2.0-only
 """Run from the project folder:  python3 -m unittest discover -s tests -v
-Every screen is drawn into a fake 10x46 window. All values are made up, and
-nothing here prints any setting."""
+Every screen is drawn into fake windows of each compact size, in both themes.
+All values are made up, and nothing here prints any setting."""
 import asyncio
 import json
 import os
@@ -19,10 +19,14 @@ sys.path[:0] = [SRC, os.path.join(os.path.dirname(HERE), "vendor")]
 import cardstar  # noqa: E402
 import cardstar_layout as layout  # noqa: E402
 import cardstar_setup as setup  # noqa: E402
+import cardstar_ui as ui  # noqa: E402
 
 ROWS, COLS = layout.ROWS, layout.COLS
 SECRET = "made-up-secret-" + "x" * 113          # 128 characters, the longest
 FULL_NOTE = setup.FORCE_QUIT_NOTE
+# Every compact size: the 0.1.7 default and each gh0st-term text size.
+SIZES = [(ROWS, COLS)] + sorted(set(layout.GH0ST_ZOOM.values()))
+THEMES = list(ui.THEMES)
 
 
 class FakeWin:
@@ -70,6 +74,12 @@ class FakeWin:
             self.grid[y][x + i] = ch
         self.cursor = (y, min(self.w - 1, x + len(drawn)))
 
+    def insstr(self, y, x, text, attr=0):
+        if not (0 <= y < self.h and 0 <= x < self.w):
+            self.problems.append(("insert", y, x, len(text)))
+            return
+        self.grid[y][x] = text[0]
+
     def refresh(self):
         self.parked = self.cursor
 
@@ -89,7 +99,7 @@ def client(**kw):
     c = types.SimpleNamespace(
         tx=False, tx_since=None, tx_peak=0, tx_best=0, rx=False, since=None,
         connected=False, status="IDLE", detail="Press c to connect", typed="",
-        dtmf="", rx_vol=4, codec="ULAW",
+        dtmf="", rx_vol=4, codec="ULAW", rx_peak=0, notice="",
         cfg={"node": "12345", "username": "testuser", "mic_gain": 4.0})
     for k, v in kw.items():
         setattr(c, k, v)
@@ -144,60 +154,124 @@ PRIVATE_VALUES = dict(SETUP_VALUES, login="private", my_node="9" * 20, codec="sl
 
 class CompactBase(unittest.TestCase):
     def setUp(self):
-        self._was = layout.COMPACT
-        layout.COMPACT = True
-        cardstar._bg[0] = None
+        self._was = layout.COMPACT, layout.MARGIN
+        layout.COMPACT, layout.MARGIN = True, 1
+        ui.forget_background()
+        ui.G.clear()
+        ui.G.update(ui.UNICODE)
 
     def tearDown(self):
-        layout.COMPACT = self._was
+        layout.COMPACT, layout.MARGIN = self._was
+
+    def windows(self):
+        """A fresh fake window per size; also sets the theme of the client."""
+        for h, w in SIZES:
+            for theme in THEMES:
+                with self.subTest(size=f"{w}x{h}", theme=theme):
+                    yield FakeWin(h, w), theme
 
     def check_fits(self, win, name):
-        self.assertEqual(win.problems, [], f"{name}: drawn outside 10x46")
+        self.assertEqual(win.problems, [], f"{name}: drawn outside {win.w}x{win.h}")
         lines = win.lines()
-        self.assertLessEqual(len(lines), ROWS, name)
+        self.assertLessEqual(len(lines), win.h, name)
         for line in lines:
-            self.assertLessEqual(len(line), COLS, f"{name}: line too long")
+            self.assertLessEqual(len(line), win.w, f"{name}: line too long")
         self.assertEqual(win.parked, (0, 0), f"{name}: cursor not parked")
+        # The frame: the margin column stays blank, all four corners are drawn.
+        g = win.grid
+        for y in range(win.h):
+            self.assertEqual(g[y][0], " ", f"{name}: margin used on row {y}")
+        corners = (g[0][1], g[0][win.w - 1], g[win.h - 1][1], g[win.h - 1][win.w - 1])
+        self.assertEqual(corners, tuple(ui.G[k] for k in ("tl", "tr", "bl", "br")), name)
+
+
+def with_theme(kw, theme):
+    kw = dict(kw)
+    kw["cfg"] = dict(kw.get("cfg", client().cfg), theme=theme)
+    return kw
 
 
 class TestMainScreens(CompactBase):
     def test_every_main_screen_fits(self):
         for name, kw in {**MAIN_SCREENS, **TX_SCREENS}.items():
-            with self.subTest(screen=name):
-                win = FakeWin()
-                cardstar.draw(win, client(**kw))
+            for win, theme in self.windows():
+                cardstar.draw(win, client(**with_theme(kw, theme)))
                 self.check_fits(win, name)
 
-    def test_footer_and_short_warning_shown_whole(self):
+    def test_footer_header_and_warning_shown_whole(self):
         for name in ("idle", "failed", "connected"):
-            win = FakeWin()
-            cardstar.draw(win, client(**MAIN_SCREENS[name]))
-            text = win.text()
-            self.assertIn(layout.FORCE_QUIT_SHORT, text, name)
-            self.assertNotIn(FULL_NOTE, text, name)
-            keys = ("SPACE=PTT d=disconnect q=quit" if name == "connected"
-                    else "c=connect d=disconnect s=setup q=quit")
-            self.assertEqual(win.lines()[ROWS - 1], keys, name)
-            self.assertIn("CardStar 12345", win.lines()[0], name)
+            for win, theme in self.windows():
+                c = client(**with_theme(MAIN_SCREENS[name], theme))
+                cardstar.draw(win, c)
+                text = win.text()
+                self.assertTrue(any(n in text for n in ui.FORCE_QUIT_NOTES), name)
+                keys = ui.keys_main(c, win.w - 1 < ui.NARROW)
+                self.assertIn(keys, win.lines()[-1], name)
+                self.assertIn("12345", win.lines()[0], name)
+                word = "linked" if name == "connected" else "failed" if name == "failed" else "offline"
+                self.assertIn(word, win.lines()[0], name)
+
+    def test_codec_of_own_link_in_header(self):
+        for codec in ("ULAW", "SLIN16"):
+            for win, theme in self.windows():
+                cardstar.draw(win, client(**with_theme(dict(
+                    MAIN_SCREENS["connected"], codec=codec), theme)))
+                self.assertIn(f"12345 {ui.G['sep']} {codec}", win.lines()[0])
 
     def test_status_time_volume_visible(self):
-        win = FakeWin()
-        cardstar.draw(win, client(**MAIN_SCREENS["connected-rx"]))
-        text = win.text()
-        for want in ("Status: CONNECTED", "Time:   00:05", "Vol 4/5 auto", "RX",
-                     "0-9 * # then Enter"):
-            self.assertIn(want, text)
+        for win, theme in self.windows():
+            cardstar.draw(win, client(**with_theme(MAIN_SCREENS["connected-rx"], theme)))
+            text = win.text()
+            for want in ("RX", "Receiving", "0:05", "vol 4/5", "rx"):
+                self.assertIn(want, text)
+
+    def test_details_and_messages_shown(self):
+        for win, theme in self.windows():
+            cardstar.draw(win, client(**with_theme(MAIN_SCREENS["failed"], theme)))
+            self.assertIn("Failed", win.text())
+            self.assertIn("No answer from server", win.text())
+        for win, theme in self.windows():
+            cardstar.draw(win, client(**with_theme(dict(MAIN_SCREENS["connected"],
+                                                        detail="Press d first, then s"), theme)))
+            self.assertIn("Press d first, then s", win.text())
 
     def test_tx_screen_contents(self):
-        win = FakeWin()
-        cardstar.draw(win, client(**TX_SCREENS["tx-loud"]))
-        text = win.text()
-        for want in ("TRANSMITTING", "auto-stop in", "gain 10x", "loudest 100%",
-                     "SPACE = stop TX", layout.FORCE_QUIT_SHORT):
-            self.assertIn(want, text)
+        for win, theme in self.windows():
+            cardstar.draw(win, client(**with_theme(TX_SCREENS["tx-loud"], theme)))
+            text = win.text()
+            for want in ("TX", "Transmitting", "pk 100%", "space stop", "live", "0:01"):
+                self.assertIn(want, text)
+            self.assertTrue("auto-stop 0:01" in text or "stop in 0:01" in text)
+            self.assertTrue(any(n in text for n in ui.FORCE_QUIT_NOTES))
+            if win.w - 1 >= ui.NARROW:
+                self.assertIn("gain 10" + ui.G["times"], text)
 
-    def test_short_warning_fits(self):
-        self.assertLessEqual(len(layout.FORCE_QUIT_SHORT), COLS - 1)
+    def test_paused_notice(self):
+        for win, theme in self.windows():
+            c = client(**with_theme(MAIN_SCREENS["connected"], theme))
+            c.notice, c.notice_until = "", 0.0
+            layout.SIZE = (win.h, win.w)
+            cardstar.note_gap(c, 0.2)
+            self.assertEqual(c.notice, "")
+            cardstar.note_gap(c, 30.0)
+            self.assertTrue(c.notice.startswith("Paused at screen-off"))
+            cardstar.draw(win, c)
+            self.check_fits(win, "paused")
+            self.assertIn("Paused at screen-off", win.text())
+
+    def test_ascii_fallback(self):
+        ui.G.clear()
+        ui.G.update(ui.ASCII)
+        for name, kw in {**MAIN_SCREENS, **TX_SCREENS}.items():
+            for win, theme in self.windows():
+                cardstar.draw(win, client(**with_theme(kw, theme)))
+                self.check_fits(win, name)
+                self.assertTrue(all(ord(ch) < 128 for ch in win.text()), name)
+
+    def test_short_warnings_fit(self):
+        narrowest = min(w for _h, w in SIZES) - 1
+        self.assertLessEqual(len(ui.FORCE_QUIT_NOTES[-1]), narrowest - 4)
+        self.assertEqual(ui.FORCE_QUIT_NOTES[1], layout.FORCE_QUIT_SHORT)
 
 
 class TestSetupScreens(CompactBase):
@@ -208,55 +282,79 @@ class TestSetupScreens(CompactBase):
                     for message in ("", "Node number is needed (digits only)",
                                     "Could not save the settings file"):
                         name = f"setup at={at} editing={editing} msg={bool(message)}"
-                        with self.subTest(screen=name, full=bool(values["host"])):
-                            win = FakeWin()
-                            setup._draw(win, dict(values), at, message, editing, False)
+                        for win, theme in self.windows():
+                            setup._draw(win, dict(values, theme=theme), at, message,
+                                        editing, False)
                             self.check_fits(win, name)
 
     def test_all_fields_and_footer_visible(self):
-        # 0.2.0: more fields than rows, so the list scrolls: each field must be
-        # on screen when the cursor is on it, with the footer always shown.
+        # The list scrolls: each field must be on screen when the cursor is on
+        # it, with the key help always shown (and the warning where there is room).
         for values in (SETUP_VALUES, PRIVATE_VALUES):
             for at, (_name, label, _hint, _max) in enumerate(setup.visible(values)):
-                win = FakeWin()
-                setup._draw(win, dict(values), at, "", True, False)
-                text = win.text()
-                self.assertIn(f"{label:<10}: ", text)
-                self.assertIn(layout.FORCE_QUIT_SHORT, text)
-                self.assertEqual(win.lines()[ROWS - 1], setup.footer_keys(True))
+                for win, theme in self.windows():
+                    setup._draw(win, dict(values, theme=theme), at, "", True, False)
+                    text = win.text()
+                    self.assertIn(label.lower(), text)
+                    narrow = win.w - 1 < ui.NARROW
+                    self.assertIn(ui.keys_setup(True, narrow), win.lines()[-1])
+                    if win.h >= 10:
+                        self.assertTrue(any(n in text for n in ui.FORCE_QUIT_NOTES))
+
+    def test_theme_field_and_message(self):
+        at = [f[0] for f in setup.visible(SETUP_VALUES)].index("theme")
+        for win, theme in self.windows():
+            setup._draw(win, dict(SETUP_VALUES, theme=theme), at, "Mic gain must be 1 to 10",
+                        True, False)
+            self.assertIn(f"{ui.G['left']} {theme} {ui.G['right']}", win.text())
+            self.assertIn("Mic gain must be 1 to 10"[: win.w - 5], win.text())
 
     def test_show_hide_secret_fits(self):
         at = [f[0] for f in setup.FIELDS].index("secret")
         for editing, secret in ((False, SECRET), (True, SECRET), (True, ""), (False, "")):
             values = dict(SETUP_VALUES, secret=secret)
             for reveal in (False, True):
-                with self.subTest(editing=editing, reveal=reveal, empty=not secret):
-                    win = FakeWin()
-                    setup._draw(win, values, at, "", editing, reveal)
+                for win, theme in self.windows():
+                    setup._draw(win, dict(values, theme=theme), at, "", editing, reveal)
                     self.check_fits(win, "secret view")
-                    shown = win.text().replace("\n", "")
+                    inside = "".join(line[3:-1].rstrip() if len(line) > 4 else ""
+                                     for line in win.lines()[1:-1])
                     if reveal and secret:   # all of it must be readable
-                        self.assertIn(SECRET + "_", shown)
+                        self.assertIn(SECRET + ui.G["cursor"], inside)
                     else:
-                        self.assertNotIn(SECRET[:20], shown)
+                        self.assertNotIn(SECRET[:20], win.text().replace("\n", ""))
 
 
-class TestFullLayoutUnchanged(unittest.TestCase):
-    """With compact off, the full layout is what it was."""
+class TestFullLayout(unittest.TestCase):
+    """With compact off: the whole terminal, up to 64x16, no margin."""
 
-    def test_full_note_used(self):
-        layout.COMPACT = False
+    def setUp(self):
+        self._was = layout.COMPACT, layout.MARGIN
+        layout.COMPACT, layout.MARGIN = False, 0
+        ui.forget_background()
+
+    def tearDown(self):
+        layout.COMPACT, layout.MARGIN = self._was
+
+    def test_full_note_and_size(self):
         win = FakeWin(24, 80)
-        cardstar._bg[0] = None
         cardstar.draw(win, client())
+        self.assertEqual(win.problems, [])
         self.assertIn(FULL_NOTE, win.text())
-        self.assertEqual(win.lines()[23], "c=connect d=disconnect s=setup q=quit")
-        self.assertEqual(win.parked[0], 23)       # cursor not moved
+        lines = win.lines()
+        self.assertEqual(lines[0][0], ui.G["tl"])              # no margin
+        self.assertEqual(len(lines[0]), layout.MAX_COLS)
+        self.assertEqual(lines[layout.MAX_ROWS - 1][0], ui.G["bl"])
+        self.assertEqual("".join(lines[layout.MAX_ROWS:]).strip(), "")
 
     def test_area_is_stdscr_when_full(self):
-        layout.COMPACT = False
-        sentinel = object()
+        class Std:
+            def getmaxyx(self):
+                return 24, 80
+        sentinel = Std()
         self.assertIs(layout.area(sentinel), sentinel)
+        self.assertEqual(layout.SIZE, (layout.MAX_ROWS, layout.MAX_COLS))
+        self.assertEqual(layout.MARGIN, 0)
 
 
 class TestChoose(unittest.TestCase):
@@ -399,16 +497,18 @@ class TestSettingsFile(unittest.TestCase):
     def test_first_run_keeps_key_from_incomplete_file(self):
         self.write({"compact": True})
         # 0.2.0: one more Enter for Login (after Port), one for Audio (before Mic gain)
+        # 0.3.0: one more for Theme (the last field)
         keys = (list("example.org") + ["\n", "\n", "\n"] + list("testuser") + ["\n"]
-                + list("made-up-secret") + ["\n"] + list("12345") + ["\n", "\n", "\n", "\n"])
+                + list("made-up-secret") + ["\n"] + list("12345") + ["\n"] * 5)
         new, _ = self.run_setup(None, keys)
         self.assertIsNotNone(new)
         self.assertIs(self.read()["compact"], True)
 
     def test_first_run_writes_auto(self):
         # 0.2.0: one more Enter for Login (after Port), one for Audio (before Mic gain)
+        # 0.3.0: one more for Theme (the last field)
         keys = (list("example.org") + ["\n", "\n", "\n"] + list("testuser") + ["\n"]
-                + list("made-up-secret") + ["\n"] + list("12345") + ["\n", "\n", "\n", "\n"])
+                + list("made-up-secret") + ["\n"] + list("12345") + ["\n"] * 5)
         new, _ = self.run_setup(None, keys)
         self.assertIsNotNone(new)
         self.assertEqual(self.read()["compact"], "auto")

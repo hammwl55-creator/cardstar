@@ -11,6 +11,7 @@ import re
 import tempfile
 
 import cardstar_layout
+import cardstar_ui
 
 CONFIG_DIR = os.path.expanduser("~/.config/cardstar")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config")
@@ -31,12 +32,14 @@ FIELDS = [
     ("caller_id", "Caller ID", "Optional - may be left blank", 64),
     ("codec", "Audio", "Left/Right: ulaw, or slin16 (16 kHz)", 6),
     ("mic_gain", "Mic gain", "1 to 10, blank = 4 (normal)", 4),
+    ("theme", "Theme", "Left/Right: neon or minimal", 7),
 ]
 # Settings picked with Left/Right. The first choice is the default, and is
 # what a settings file from CardStar 0.1.x (without these keys) gets.
 CHOICES = {
     "login": ["secret", "private"],     # private = Ampersand "private put" node, no secret
     "codec": ["ulaw", "slin16"],        # slin16 is offered first, ulaw kept as fallback
+    "theme": ["neon", "minimal"],       # 0.3.0 looks; files from before 0.3.0 get neon
 }
 BYTE_ORDERS = ["auto", "little", "big"]  # slin16 wire order; file-only setting
 # The IAX2 user name a private node calls in with (as in "private put ... radio@...").
@@ -109,6 +112,8 @@ def load():
         for name, options in CHOICES.items():   # 0.1.x files: today's behaviour
             if name not in data:
                 cfg[name] = options[0]
+        if cfg["theme"] not in CHOICES["theme"]:   # a look is never worth losing settings
+            cfg["theme"] = CHOICES["theme"][0]
         cfg["port"] = str(cfg["port"])
         gain = clamp_gain(data.get("mic_gain"))
         cfg["mic_gain"] = ""               # checked separately, just above
@@ -121,26 +126,44 @@ def load():
         cfg["compact"] = cardstar_layout.config_value(data.get("compact", "auto"))
         order = data.get("slin_byte_order", "auto")
         cfg["slin_byte_order"] = order if order in BYTE_ORDERS else "auto"
+        cfg["screen"] = screen_value(data.get("screen", "auto"))
         return cfg
     except (OSError, ValueError, AttributeError):
         return None
 
 
-def read_compact():
-    """Just the "compact" setting ("auto", True or False), even when the rest
-    of the file is missing or incomplete (as on the first-run screen)."""
+def screen_value(value) -> str:
+    """The settings file's "screen": "auto", or a size such as "53x12"."""
+    return value.strip().lower() if cardstar_layout.parse_size(value) else "auto"
+
+
+def read_setting(name: str, default):
+    """One setting straight from the file, even when the rest of the file is
+    missing or incomplete (as on the first-run screen)."""
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
             data = json.load(f)
-        return cardstar_layout.config_value(data.get("compact", "auto"))
+        value = data.get(name, default)
     except (OSError, ValueError, AttributeError):
-        return "auto"
+        return default
+    if name == "screen":
+        return screen_value(value)
+    if name == "compact":
+        return cardstar_layout.config_value(value)
+    return value
+
+
+def read_compact():
+    """Just the "compact" setting ("auto", True or False)."""
+    return read_setting("compact", "auto")
 
 
 def save(cfg: dict) -> None:
     make_private()
     if "compact" not in cfg:               # never drop the setting
         cfg = dict(cfg, compact=read_compact())
+    if "screen" not in cfg:                # file-only setting: keep it too
+        cfg = dict(cfg, screen=read_setting("screen", "auto"))
     fd, tmp = tempfile.mkstemp(dir=CONFIG_DIR, prefix=".config-")  # mode 600
     try:
         os.fchmod(fd, 0o600)
@@ -156,83 +179,34 @@ def save(cfg: dict) -> None:
 
 
 def footer_keys(editing: bool) -> str:
-    # First run: Esc leaves the app. Editing: Esc goes back to the main screen.
-    return f"Enter=next Up/Down=move Esc={'back' if editing else 'quit'}"
+    """The key help on the setup screen (Esc leaves the app on first run,
+    goes back to the main screen when changing settings)."""
+    return cardstar_ui.keys_setup(editing, narrow=False)
 
 
 def _draw(scr, values, at, message, editing, reveal) -> None:
     fields = visible(values)
-    scr.erase()
-    h, w = scr.getmaxyx()
-
-    def put(y, x, text, attr=0):
-        if 0 <= y < h:
-            try:
-                scr.addnstr(y, x, text, max(0, w - x - 1), attr)
-            except curses.error:
-                pass
-
+    theme = values.get("theme", CHOICES["theme"][0])
     name, _label, hint, _longest = fields[at]
     if name == "secret":
         value = values["secret"]
-        count = f"{len(value)} characters"
         if reveal:                          # the whole secret, wrapped
-            put(0, 0, f"Secret shown - {count}", curses.A_BOLD)
-            if editing and not value:
-                put(1, 0, "(saved secret is never shown)")
-            else:
-                text, wide = value + "_", max(1, w - 1)
-                for row, start in enumerate(range(0, len(text), wide)):
-                    if 1 + row < h - 2:
-                        put(1 + row, 0, text[start:start + wide])
-            put(h - 2, 0, message or "Left/Right = hide", curses.A_BOLD if message else 0)
-            put(h - 1, 0, footer_keys(editing), curses.A_DIM)
-            cardstar_layout.park(scr)
-            scr.refresh()
+            cardstar_ui.draw_secret(scr, theme, value, message, editing)
             return
+        lr = cardstar_ui.G["leftright"]
         if editing and not value:
-            hint = "Blank keeps it. Left/Right = show"
+            hint = f"Blank keeps it. {lr} = show"
         else:
-            hint = f"{count}. Left/Right = show"
-
-    footer = []
-    if h >= 9:
-        footer.append((message or hint, curses.A_BOLD if message else 0))
-    footer.append((message if message and h < 9
-                   else cardstar_layout.force_quit_note(FORCE_QUIT_NOTE), 0))
-    footer.append((footer_keys(editing), curses.A_DIM))
-    rows = max(1, h - len(footer))          # fields visible; scrolls if short
-    first = max(0, min(at - rows + 1, len(fields) - rows))
-
-    y = 0
-    if rows > len(fields):
-        put(y, 0, "CardStar setup", curses.A_BOLD)
-        y += 1
-    room = max(1, w - 14)
-    for i, (name, label, _hint, _max) in enumerate(fields[first:first + rows], first):
+            hint = f"{len(value)} characters. {lr} = show"
+    rows = []
+    for name, label, _hint, _max in fields:
         value = values.get(name, CHOICES[name][0] if name in CHOICES else "")
-        if name in CHOICES:
-            shown = f"< {value} >" if i == at else value
-            put(y, 0, f"{label:<10}: ", curses.A_BOLD if i == at else 0)
-            put(y, 12, shown[-room:])
-            y += 1
-            continue
         if name == "secret":
-            shown = "*" * len(value)
+            value = cardstar_ui.G["mask"] * len(value)
             if editing and not value:
-                shown = "(unchanged)"
-        else:
-            shown = value
-        if i == at:
-            shown = (shown if shown != "(unchanged)" else "")[-(room - 1):] + "_"
-        put(y, 0, f"{label:<10}: ", curses.A_BOLD if i == at else 0)
-        put(y, 12, shown[-room:])
-        y += 1
-    for text, attr in footer:
-        put(y, 0, text, attr)
-        y += 1
-    cardstar_layout.park(scr)
-    scr.refresh()
+                value = "(unchanged)" if fields[at][0] != "secret" else ""
+        rows.append((label, value, name in CHOICES))
+    cardstar_ui.draw_setup(scr, theme, rows, at, message, hint, editing)
 
 
 async def setup_screen(scr, old, stop):
@@ -248,8 +222,7 @@ async def setup_screen(scr, old, stop):
         values["mic_gain"] = f"{clamp_gain(old.get('mic_gain')):g}"[:4]
     at, message, reveal = 0, "", False
     scr.nodelay(True)
-    scr.bkgd(" ", 0)
-    scr.clear()
+    cardstar_ui.forget_background()
     while not stop.is_set():
         fields = visible(values)
         at = min(at, len(fields) - 1)
@@ -268,7 +241,8 @@ async def setup_screen(scr, old, stop):
             step = 1 if key == curses.KEY_RIGHT else -1
             values[name] = opts[(opts.index(values[name]) + step) % len(opts)]
             message = ""
-            scr.clear()
+            if name == "theme":
+                cardstar_ui.forget_background()   # repaint in the new look
             continue
         if name == "secret" and key in SHOW_HIDE_KEYS:
             reveal = not reveal
@@ -292,6 +266,7 @@ async def setup_screen(scr, old, stop):
             cfg["mic_gain"] = clamp_gain(cfg["mic_gain"] or DEFAULT_MIC_GAIN)
             cfg["compact"] = old.get("compact", "auto") if old else read_compact()
             cfg["slin_byte_order"] = old.get("slin_byte_order", "auto") if old else "auto"
+            cfg["screen"] = (old.get("screen", "auto") if old else read_setting("screen", "auto"))
             try:
                 save(cfg)
             except OSError:

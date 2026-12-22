@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.0
+
+Settings files from 0.1.x and 0.2.x keep working with no edits; they get the
+new default look (neon). Logging in, codecs and keys are unchanged.
+
+- **New look.** Two themes: **neon** (default: deep dark background, violet
+  lines, magenta TX, cyan RX) and **minimal** (terminal background, grey lines,
+  one soft accent). A thin frame with the node, your link's codec and a link
+  dot in the top line; a coloured TX / RX label; slim level meters for your mic
+  and for received audio; short key help in the bottom line. Pick it in setup
+  (new Theme field, the last one) or with `"theme"` in the settings file. Plain
+  ASCII on terminals that are not UTF-8.
+- **Fills the Cardputer's screen.** Under Gh0st OS the layout follows
+  gh0st-term's text size (Fn+r / Fn+t): 53x12, 40x10, 40x9 or 32x8, instead of
+  a fixed 46x10. CardStar only reads the size. `"screen": "40x9"` in the
+  settings file (or `CARDSTAR_SCREEN`) sets it by hand. A one-column margin
+  keeps the frame clear of the screen edge.
+- **Screen off.** Gh0st OS pauses apps when the screen turns off, which ended
+  calls. CardStar now asks to run in the background (launcher entry and Store
+  listing); if it still gets paused, it says so: turn on "Runs in background"
+  for CardStar in Settings.
+- **Headphones.** Received audio is sent as two identical channels, so both
+  ears get it whatever the system's mono handling. Mic input unchanged.
+- Tests: `tests/test_v030.py` (old settings files, theme and screen settings,
+  text sizes, stereo); every screen is checked at each size in both themes.
+
 ## 0.2.1
 
 - **Fix: no sound from some hubs.** When a hub starts sending the moment

@@ -5,3 +5,4 @@ Terminal=true
 Sysplause=false
 Icon=share/images/cardstar_100.png
 Type=Application
+X-Gh0st-Background=true

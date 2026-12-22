@@ -54,8 +54,10 @@ class Screen:
         self.dec = codecs.getincrementaldecoder("utf-8")("replace")
         self.state, self.buf = "ground", ""
 
+    area = (AREA_R, AREA_C)       # may be set per run (CARDSTAR_SCREEN)
+
     def in_area(self, r, c):
-        return r < AREA_R and c < AREA_C
+        return r < self.area[0] and c < self.area[1]
 
     def mark(self, what, r, c):
         if not self.in_area(r, c):
@@ -305,15 +307,23 @@ class App:
         self.pump(wait)
 
     def quit(self):
+        # Press q only if the app is still running: typed after it has exited
+        # (Esc on first run), the terminal itself would echo the "q".
         try:
-            os.write(self.fd, b"q")
-        except OSError:
-            pass
-        self.pump(3)
-        try:
-            _, status = os.waitpid(self.pid, 0)
+            done, status = os.waitpid(self.pid, os.WNOHANG)
         except ChildProcessError:
-            status = 0
+            done, status = self.pid, 0
+        if not done:
+            try:
+                os.write(self.fd, b"q")
+            except OSError:
+                pass
+        self.pump(3)
+        if not done:
+            try:
+                _, status = os.waitpid(self.pid, 0)
+            except ChildProcessError:
+                status = 0
         os.close(self.fd)
         return status
 
@@ -356,7 +366,7 @@ def check(name, ok, note=""):
 
 def area_report(app, name):
     s = app.screen
-    check(f"{name}: nothing drawn outside 10x46", not s.outside,
+    check(f"{name}: nothing drawn outside {s.area[1]}x{s.area[0]}", not s.outside,
           f"{len(s.outside)} cells, first {s.outside[:3]}" if s.outside else "")
     bad = [p for p in app.cursor_checks if not s.in_area(*p)]
     check(f"{name}: cursor rests inside the area ({len(app.cursor_checks)} checks)", not bad,
@@ -377,27 +387,27 @@ def main():
     home = make_home(server.port)
     app = App(home, ["--compact", "--connect"])
     shots = {}
-    check("compact: connects to the fake server", app.pump(15, r"Status: CONNECTED"))
+    check("compact: connects to the fake server", app.pump(15, r"linked"))
     app.settle()
     shots["main (connected)"] = app.screen.text(AREA_R, AREA_C)
     app.key("+")
     app.key("-")
     app.key("-")
-    check("compact: volume shown", "Vol 3/5 auto" in app.screen.text())
+    check("compact: volume shown", "vol 3/5" in app.screen.text())
     app.key("*3")
     app.settle()
     shots["typing DTMF"] = app.screen.text(AREA_R, AREA_C)
     app.key("\r")
     app.settle()
-    check("compact: DTMF sent shown", "Sent: *3" in app.screen.text())
+    check("compact: DTMF sent shown", "sent *3" in app.screen.text())
     app.key(" ", 1.5)
-    ok = app.pump(3, r"TRANSMITTING")
+    ok = app.pump(3, r"Transmitting")
     app.settle()
     shots["transmitting"] = app.screen.text(AREA_R, AREA_C)
-    check("compact: TX screen", ok and "auto-stop in" in app.screen.text())
+    check("compact: TX screen", ok and "auto-stop" in app.screen.text())
     app.key(" ", 1.5)
     app.settle()
-    check("compact: TX stopped", "TRANSMITTING" not in app.screen.text())
+    check("compact: TX stopped", "Transmitting" not in app.screen.text())
     app.key("d", 1.5)
     app.settle()
     shots["disconnected"] = app.screen.text(AREA_R, AREA_C)
@@ -405,7 +415,7 @@ def main():
     app.settle()
     shots["setup (editing)"] = app.screen.text(AREA_R, AREA_C)
     # 0.2.0: the field list scrolls (Mic gain is further down) and Login comes before Username
-    check("compact: setup screen", "Server" in app.screen.text() and "Login" in app.screen.text())
+    check("compact: setup screen", "server" in app.screen.text() and "login" in app.screen.text())
     for _ in range(4):
         app.key("\x1bOB", 0.3)               # down to the secret field
     app.key("\x1bOD", 0.6)                  # Left = show
@@ -416,7 +426,7 @@ def main():
     app.settle()
     for _ in range(6):
         app.key("\x1bOB", 0.2)
-    check("compact: setup scrolls to Mic gain", "Mic gain" in app.screen.text())
+    check("compact: setup scrolls to Mic gain", "mic gain" in app.screen.text())
     app.key("\x1b", 1.0)                    # Esc = back
     app.settle()
     shots["back from setup"] = app.screen.text(AREA_R, AREA_C)
@@ -430,7 +440,7 @@ def main():
     # 2. Compact via CARDSTAR_COMPACT, first run (no settings file).
     home = make_home(server.port, write_config=False)
     app = App(home, [], {"CARDSTAR_COMPACT": "1"})
-    check("first run: setup screen shown", app.pump(8, r"Server"))
+    check("first run: setup screen shown", app.pump(8, r"server"))
     app.settle()
     shots["first-run setup"] = app.screen.text(AREA_R, AREA_C)
     app.key("\x1b", 1.5)                    # Esc = quit on first run
@@ -441,21 +451,45 @@ def main():
     # 3. Control: --no-compact at 24x80 uses the whole screen.
     home = make_home(server.port)
     app = App(home, ["--no-compact"])
-    app.pump(5, r"c=connect")
+    app.pump(5, r"c connect")
     app.settle()
     full = app.screen.text()
     app.quit()
     check("control: full layout draws outside the area (checker works)",
-          bool(app.screen.outside) and "c=connect" in full.splitlines()[ROWS - 1])
+          bool(app.screen.outside) and "c connect" in full.splitlines()[15])
+    shutil.rmtree(home)
+
+    # 4. 0.3.0: another size (CARDSTAR_SCREEN, as for a bigger gh0st-term text).
+    home = make_home(server.port)
+    app = App(home, ["--compact", "--connect"], {"CARDSTAR_SCREEN": "40x9"})
+    app.screen.area = (9, 40)
+    check("40x9: connects", app.pump(15, r"linked"))
+    app.settle()
+    shots["main (connected), 40x9"] = app.screen.text(9, 40)
+    app.key(" ", 1.5)
+    ok = app.pump(3, r"Transmitting")
+    app.settle()
+    shots["transmitting, 40x9"] = app.screen.text(9, 40)
+    check("40x9: TX screen", ok)
+    app.key(" ", 1.5)
+    app.key("d", 1.5)
+    app.key("s", 1.0)
+    app.settle()
+    shots["setup, 40x9"] = app.screen.text(9, 40)
+    app.key("\x1b", 1.0)
+    status = app.quit()
+    check("40x9: quits cleanly with q", os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0)
+    area_report(app, "40x9 session")
     shutil.rmtree(home)
 
     print("\nCompact screens as drawn (top-left 10x46 of the 24x80 pty):")
     for name, text in shots.items():
-        lines = (text.splitlines() + [""] * AREA_R)[:AREA_R]
-        print(f"\n[{name}]\n+" + "-" * AREA_C + "+")
+        lines = text.splitlines()
+        cols = max([AREA_C] + [len(line) for line in lines])
+        print(f"\n[{name}]\n+" + "-" * cols + "+")
         for line in lines:
-            print("|" + line.ljust(AREA_C) + "|")
-        print("+" + "-" * AREA_C + "+")
+            print("|" + line.ljust(cols) + "|")
+        print("+" + "-" * cols + "+")
     print(f"\n{sum(RESULTS)}/{len(RESULTS)} pty checks passed")
     sys.exit(0 if all(RESULTS) else 1)
 

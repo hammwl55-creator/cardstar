@@ -34,6 +34,7 @@ from iax2.formats import format_info  # noqa: E402
 import cardstar_layout  # noqa: E402
 import cardstar_mic  # noqa: E402
 import cardstar_setup  # noqa: E402
+import cardstar_ui  # noqa: E402
 
 PLAINTEXT_REFUSED = "plain-text login refused by CardStar"
 _library_auth_reply = iax2.call.build_auth_reply
@@ -52,10 +53,21 @@ def _auth_reply_no_plaintext(creds, methods, challenge):
 iax2.call.build_auth_reply = _auth_reply_no_plaintext
 iax2.registration.build_auth_reply = _auth_reply_no_plaintext
 
-# Receive audio: played through PipeWire with pacat (16-bit mono; 8 kHz for
-# ulaw, 16 kHz on a slin16 link).
+# Receive audio: played through PipeWire with pacat (16-bit; 8 kHz for ulaw,
+# 16 kHz on a slin16 link). AllStar audio is mono; it is sent to the player as
+# two identical channels, so headphones get it in both ears whatever the
+# system's mono handling (the CardputerZero speaker plays the left channel).
 PLAYER = ["pacat", "--playback", "--raw", "--format=s16le", "--rate=8000",
-          "--channels=1", "--latency-msec=80", "--client-name=cardstar"]
+          "--channels=2", "--latency-msec=80", "--client-name=cardstar"]
+
+
+def to_stereo(pcm: bytes) -> bytes:
+    """16-bit mono -> 16-bit stereo with the same sound left and right."""
+    mono = array.array("h", pcm)
+    both = array.array("h", bytes(len(mono) * 4))
+    both[0::2] = mono
+    both[1::2] = mono
+    return both.tobytes()
 
 
 def at_rate(cmd: list, rate: int) -> list:
@@ -207,6 +219,9 @@ class Client:
         self.mic_proc = None       # the running mic recorder, if any
         self.mic_last = 0.0        # when the mic last delivered audio
         self.rx_until = 0.0        # show RX until this time
+        self.rx_peak = 0           # received level after volume (for the meter)
+        self.notice = ""           # e.g. "paused at screen-off" (shown a while)
+        self.notice_until = 0.0
         self.rx_vol = RX_VOL_START
         self.agc = AutoGain()
         self.rx_frames = self.rx_lost = 0
@@ -461,7 +476,8 @@ class Client:
                     pcm = bytes(len(pcm))   # mute speaker while transmitting
                 else:
                     pcm = self.agc.process(pcm, RX_VOL_TARGETS[self.rx_vol])
-                player.stdin.write(pcm)
+                self.rx_peak = max(self.rx_peak * 0.85, max(map(abs, array.array("h", pcm))))
+                player.stdin.write(to_stereo(pcm))
                 await player.stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
             self.detail = "Speaker player stopped"
@@ -502,110 +518,32 @@ class Client:
         self.typed = ""
 
 
-# ---- screen (fits 38 x 8; compact mode: a fixed 46 x 10 area) ---------
-COLORS = {"CONNECTED": 1, "CONNECTING": 2, "DISCONNECTING": 2, "RECONNECTING": 2,
-          "FAILED": 3}
-HAS_COLOR = False
+# ---- screen (the look lives in cardstar_ui) ------------------------------
+# Gh0st OS freezes apps at screen-off unless "Runs in background" is on in
+# Settings. A frozen app notices afterwards: its own clock jumped.
+FROZEN_GAP = 5.0          # seconds between two screen updates that means "frozen"
+NOTICE_FOR = 60.0         # how long the notice stays
+PAUSED_NOTICE = "Paused at screen-off: Settings > CardStar > Runs in background"
+PAUSED_SHORT = "Paused at screen-off: allow background"
 
 
 def setup_colors() -> None:
-    """Use colours if the terminal has them. The launcher's terminal
-    reports itself as a plain 'vt100', so fall back to black & white."""
-    global HAS_COLOR
-    try:
-        if not curses.has_colors():
-            return
-        curses.start_color()
-        try:
-            curses.use_default_colors()
-            bg = -1
-        except curses.error:
-            bg = curses.COLOR_BLACK
-        curses.init_pair(1, curses.COLOR_GREEN, bg)
-        curses.init_pair(2, curses.COLOR_YELLOW, bg)
-        curses.init_pair(3, curses.COLOR_RED, bg)
-        curses.init_pair(4, curses.COLOR_WHITE, curses.COLOR_BLUE)   # RX block
-        curses.init_pair(5, curses.COLOR_BLACK, curses.COLOR_GREEN)  # TX = live mic
-        HAS_COLOR = True
-    except curses.error:
-        HAS_COLOR = False
-
-
-def pair(n: int) -> int:
-    return curses.color_pair(n) if HAS_COLOR else 0
-
-
-_bg = [None]  # current window background (so we only change it when needed)
+    """Colours and symbols for this terminal (see cardstar_ui)."""
+    cardstar_ui.init_colors()
 
 
 def draw(scr, c: Client) -> None:
-    # While transmitting, the whole window background is green, so every
-    # cell (edges included) is filled - no black gaps.
-    big = (pair(5) if HAS_COLOR else curses.A_REVERSE) | curses.A_BOLD
-    want_bg = big if c.tx else 0
-    if _bg[0] != want_bg:
-        scr.bkgd(" ", want_bg)
-        scr.clear()               # repaint everything once on the switch
-        _bg[0] = want_bg
-    scr.erase()
-    h, w = scr.getmaxyx()
+    if c.notice and time.monotonic() > c.notice_until:
+        c.notice = ""
+    cardstar_ui.draw_main(scr, c)
 
-    def put(y, x, text, attr=0):
-        if y < h:
-            try:
-                scr.addnstr(y, x, text, max(0, w - x - 1), attr)
-            except curses.error:
-                pass
 
-    if c.tx:  # whole screen becomes a big TX banner
-        left =max(0, TX_TIMEOUT - int(time.monotonic() - c.tx_since))
-        bar = "#" * min(w - 12, int(c.tx_peak / 32767 * (w - 12) + 0.5))
-        lines = ["", ">>>  TRANSMITTING  <<<", "",
-                 "ON AIR - node " + c.cfg["node"], f"auto-stop in {left:3d}s",
-                 f"gain {c.cfg['mic_gain']:g}x   loudest {min(100, c.tx_best * 100 // 32767)}%",
-                 f"mic [{bar:<{w - 12}}]", "SPACE = stop TX",
-                 cardstar_layout.force_quit_note(cardstar_setup.FORCE_QUIT_NOTE)]
-        for y in range(h):
-            text = lines[y] if y < len(lines) else ""
-            put(y, 0, text.center(w - 1), big)
-        cardstar_layout.park(scr)
-        scr.refresh()
-        return
-
-    put(0, 0, f"CardStar {c.cfg['node']}  {who(c.cfg)}", curses.A_BOLD)
-    put(1, 0, "-" * (w - 1))
-    color = pair(COLORS.get(c.status, 0)) | curses.A_BOLD
-    put(2, 0, "Status: ")
-    put(2, 8, c.status, color)
-    if c.rx:  # big green RX block, top right
-        rx = (pair(4) if HAS_COLOR else curses.A_REVERSE) | curses.A_BOLD
-        put(2, w - 7, "      ", rx)
-        put(3, w - 7, "  RX  ", rx)
-        put(4, w - 7, "      ", rx)
-    if c.since is not None and c.connected:
-        s = int(time.monotonic() - c.since)
-        put(3, 0, f"Time:   {s // 60:02d}:{s % 60:02d}")
-    put(4, 0, c.detail)
-    if c.connected:
-        put(5, 0, "Type: ")
-        if c.typed:
-            put(5, 6, c.typed + "_  Enter=send", curses.A_BOLD)
-        else:
-            put(5, 6, "0-9 * # then Enter", curses.A_DIM)
-        # Only this link (CardStar <-> the node). Other links may differ.
-        put(6, 0, f"Your link: {c.codec}")
-        if c.dtmf:
-            put(6, 19, f"Sent: {c.dtmf}")
-    put(3, 15, f"Vol {c.rx_vol}/5 auto")
-    if h >= 9:
-        put(h - 2, 0, cardstar_layout.force_quit_note(cardstar_setup.FORCE_QUIT_NOTE),
-            curses.A_DIM)
-    if c.connected:
-        put(h - 1, 0, "SPACE=PTT d=disconnect q=quit", curses.A_DIM)
-    else:
-        put(h - 1, 0, "c=connect d=disconnect s=setup q=quit", curses.A_DIM)
-    cardstar_layout.park(scr)
-    scr.refresh()
+def note_gap(c: Client, gap: float) -> None:
+    """Called with the time since the last screen update."""
+    if gap >= FROZEN_GAP:
+        h, w = cardstar_layout.SIZE
+        c.notice = PAUSED_NOTICE if w - cardstar_layout.MARGIN - 6 >= len(PAUSED_NOTICE) else PAUSED_SHORT
+        c.notice_until = time.monotonic() + NOTICE_FOR
 
 
 async def ui(scr, c: Client, stop: asyncio.Event, autoconnect: bool) -> None:
@@ -618,7 +556,11 @@ async def ui(scr, c: Client, stop: asyncio.Event, autoconnect: bool) -> None:
         c.start_connect()
     last_space = -1.0
     pending_space = None             # a Space press waiting to be confirmed
+    last_draw = time.monotonic()
     while not stop.is_set():
+        now = time.monotonic()
+        note_gap(c, now - last_draw)
+        last_draw = now
         draw(scr, c)
         if pending_space is not None and time.monotonic() - pending_space >= SPACE_REPEAT:
             pending_space = None
@@ -657,7 +599,8 @@ async def ui(scr, c: Client, stop: asyncio.Event, autoconnect: bool) -> None:
                     await c.disconnect()           # stop any retry in progress
                     new = await cardstar_setup.setup_screen(scr, c.cfg, stop)
                     scr.clear()
-                    _bg[0] = None
+                    cardstar_ui.forget_background()
+                    last_draw = time.monotonic()
                     if new:
                         c.cfg = new
                         c.set("IDLE", "Settings saved")
@@ -676,16 +619,19 @@ async def ui(scr, c: Client, stop: asyncio.Event, autoconnect: bool) -> None:
 
 
 def pick_layout(stdscr, flag):
-    """Choose full or compact layout once, and return the window to draw in."""
+    """Choose full or compact layout and its size once; return the window."""
     cardstar_layout.COMPACT, _why = cardstar_layout.choose(
         flag, os.environ.get("CARDSTAR_COMPACT"), cardstar_setup.read_compact(),
         stdscr.getmaxyx())
+    size = None
     if cardstar_layout.COMPACT:
         try:
             curses.curs_set(0)
         except curses.error:
             pass
-    return cardstar_layout.area(stdscr)
+        size, _why = cardstar_layout.screen_size(
+            os.environ.get("CARDSTAR_SCREEN"), cardstar_setup.read_setting("screen", "auto"))
+    return cardstar_layout.area(stdscr, size)
 
 
 async def run(stdscr, autoconnect: bool, compact_flag=None) -> None:
@@ -720,7 +666,7 @@ def main() -> None:
                    help="connect straight away when the app opens")
     size = p.add_mutually_exclusive_group()
     size.add_argument("--compact", dest="compact", action="store_true", default=None,
-                      help="small 46x10 layout (default: automatic)")
+                      help="small-screen layout (default: automatic)")
     size.add_argument("--no-compact", dest="compact", action="store_false",
                       help="full-size layout")
     args = p.parse_args()

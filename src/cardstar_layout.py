@@ -2,9 +2,17 @@
 # Copyright (C) 2026 TheBeardedHamm
 # SPDX-License-Identifier: GPL-2.0-only
 """Gh0st OS's launcher terminal (gh0st-term) says it is 80x24, but its
-display only shows about 50x12 and pans to follow the cursor. In compact
-mode CardStar ignores the reported size, draws into a fixed 46x10 area at
-the top left and keeps the (hidden) cursor there, so nothing is off-screen.
+display only shows part of that and pans to follow the cursor. In compact
+mode CardStar ignores the reported size, draws into an area at the top left
+that fits what is really visible, and keeps the (hidden) cursor there, so
+nothing is off-screen.
+
+How big that area is (rows x columns), first match wins:
+  1. CARDSTAR_SCREEN=53x12 (columns x rows) in the environment
+  2. "screen": "53x12" in the settings file
+  3. under gh0st-term: from its text size (Fn+r / Fn+t), which it saves as
+     gh0st.term.zoom in ~/.config/cardputerzero/config.json (read only)
+  4. otherwise 46x10, the 0.1.7 compact size
 
 Chosen once at start, first match wins:
   1. --compact / --no-compact
@@ -15,12 +23,23 @@ Chosen once at start, first match wins:
 import curses
 import os
 
-ROWS, COLS = 10, 46             # the compact drawing area
+import json
+
+ROWS, COLS = 10, 46             # the compact drawing area when nothing better is known
 FULL_ROWS, FULL_COLS = 24, 80   # smaller than this counts as a small terminal
+MAX_ROWS, MAX_COLS = 16, 64     # full layout: never spread wider or taller than this
+MIN_ROWS, MIN_COLS = 6, 24      # a "screen" setting smaller than this is ignored
 GH0ST_TERM = "gh0st-term"
 PROC = "/proc"
+GH0ST_CONFIG = "~/.config/cardputerzero/config.json"
+# gh0st-term text size -> what its 320x170 screen really shows (rows, columns).
+# 0 and 1 measured on a CardputerZero; 2 and 3 worked out from the cell size.
+GH0ST_ZOOM = {0: (12, 53), 1: (10, 40), 2: (9, 40), 3: (8, 32)}
+GH0ST_UNKNOWN = (8, 32)         # a zoom level we have not met: the smallest known
 
-COMPACT = False                 # set once by choose_and_apply()
+COMPACT = False                 # set once by pick_layout()
+SIZE = (ROWS, COLS)             # rows, columns CardStar draws in (set by area())
+MARGIN = 0                      # blank columns on the left (compact: 1)
 FORCE_QUIT_SHORT = "Esc/Home 5s=kill; TX may linger"
 
 
@@ -106,13 +125,63 @@ def choose(flag, env, cfg_value, size, gh0st=None):
     return False, "auto"
 
 
-def area(stdscr):
-    """The window to draw in: the whole screen normally; in compact mode a
-    fixed window at the top left (never bigger than the real terminal)."""
-    if not COMPACT:
-        return stdscr
+def parse_size(value):
+    """(rows, columns) from "COLSxROWS" (e.g. "53x12"), or None if it is not
+    a sensible size. Columns come first, as terminals usually write it."""
+    if not isinstance(value, str):
+        return None
+    parts = value.strip().lower().split("x")
+    if len(parts) != 2 or not all(p.isascii() and p.isdigit() for p in parts):
+        return None
+    cols, rows = int(parts[0]), int(parts[1])
+    if not (MIN_COLS <= cols <= 500 and MIN_ROWS <= rows <= 200):
+        return None
+    return rows, cols
+
+
+def gh0st_zoom(path: str = GH0ST_CONFIG):
+    """gh0st-term's text size (an int), 0 if it was never changed, or None
+    if the file cannot be read. Only reads the file."""
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError):
+        return None
+    try:
+        zoom = data["gh0st"]["term"]["zoom"]
+    except (KeyError, TypeError):
+        return 0
+    return zoom if isinstance(zoom, int) and not isinstance(zoom, bool) else None
+
+
+def screen_size(env, cfg_value, gh0st=None, zoom_path: str = GH0ST_CONFIG):
+    """The compact area as (rows, columns), and why. See the module notes."""
+    for value, why in ((env, "CARDSTAR_SCREEN"), (cfg_value, "settings file")):
+        size = parse_size(value)
+        if size:
+            return size, why
+    if gh0st is None:
+        gh0st = under_gh0st_term()
+    if gh0st:
+        zoom = gh0st_zoom(zoom_path)
+        return GH0ST_ZOOM.get(zoom, GH0ST_UNKNOWN), f"gh0st-term text size {zoom}"
+    return (ROWS, COLS), "default"
+
+
+def area(stdscr, size=None):
+    """The window to draw in. Normal terminals: the whole screen, at most
+    MAX_ROWS x MAX_COLS. Compact mode: `size` (from screen_size()) at the
+    top left. Never bigger than the real terminal."""
+    global SIZE, MARGIN
     h, w = stdscr.getmaxyx()
-    win = curses.newwin(min(ROWS, h), min(COLS, w), 0, 0)
+    if not COMPACT:
+        SIZE, MARGIN = (min(h, MAX_ROWS), min(w, MAX_COLS)), 0
+        return stdscr
+    rows, cols = size or (ROWS, COLS)
+    SIZE, MARGIN = (min(rows, h), min(cols, w)), 1
+    win = curses.newwin(SIZE[0], SIZE[1], 0, 0)
     win.keypad(True)
     return win
 
